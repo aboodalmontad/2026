@@ -318,7 +318,7 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
     const permissions = React.useMemo(() => {
         if (!user) return defaultPermissions;
         const profile = profiles.find(p => p.id === user.id);
-        if (profile?.role === 'admin' || !profile?.lawyer_id) {
+        if (profile?.role === 'admin' || (!profile?.lawyer_id && profile)) {
              // Admin or Main Lawyer gets all permissions
              return {
                  can_view_agenda: true,
@@ -331,7 +331,7 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                  can_view_reports: true
              };
         }
-        return { ...defaultPermissions, ...(profile.permissions || {}) };
+        return { ...defaultPermissions, ...(profile?.permissions || {}) };
     }, [user, profiles]);
 
     const allSessions = React.useMemo(() => clients.flatMap(c => c.cases.flatMap(cs => cs.stages.flatMap(st => st.sessions))), [clients]);
@@ -406,9 +406,6 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
             });
 
             for (const doc of expiredDocs) {
-                // We attempt to delete from cloud.
-                // Even if it fails (already deleted by someone else), we mark as archived locally because WE have the file.
-                // Note: The file stays in Supabase Database metadata (case_documents table), but is removed from Storage Bucket.
                 const { error } = await supabase.storage.from('documents').remove([doc.storagePath]);
                 
                 if (!error || (error as any).statusCode === '404') {
@@ -431,7 +428,6 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
 
             const channel = supabase.channel('db-changes')
                 .on('postgres_changes', { event: '*', schema: 'public' }, (payload) => {
-                    // Filter events relevant to the current user (own data or team data)
                     const newData = payload.new as any;
                     const oldData = payload.old as any;
                     
@@ -440,7 +436,6 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                         (oldData && (oldData.user_id === effectiveUserId || oldData.lawyer_id === effectiveUserId));
 
                     if (isRelevant) {
-                        // Special handling for new user approvals for Admin
                         if (payload.table === 'profiles' && payload.eventType === 'INSERT') {
                             const newProfile = payload.new as Profile;
                             if (!newProfile.is_approved && !newProfile.lawyer_id) {
@@ -448,7 +443,6 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                             }
                         }
                         
-                        // General Sync Alert
                         if (isAutoSyncEnabled) {
                             fetchAndRefresh();
                         } else {
@@ -478,19 +472,21 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
         const init = async () => {
             if (isAuthLoading) return;
             
+            // 1. Load from IDB first (Instant access)
             await loadSettings();
             await loadLocalData();
             
-            // Only fetch from network if no data locally or we want fresh data
-            if (isOnline) {
+            // 2. Clear loading state so UI shows local data
+            if (isMounted) setIsDataLoading(false);
+            
+            // 3. Attempt cloud sync in background
+            if (isOnline && user) {
                 try {
                     await manualSync();
                 } catch (e) {
-                    console.warn("Initial sync failed, using local data", e);
+                    console.warn("Initial background sync failed, staying with local data", e);
                 }
             }
-            
-            if (isMounted) setIsDataLoading(false);
         };
 
         init();
@@ -515,7 +511,7 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
     React.useEffect(() => {
         const timer = setInterval(() => {
             cleanupCloudStorage();
-        }, 60 * 60 * 1000); // Check every hour
+        }, 60 * 60 * 1000); 
         
         if (isOnline && !isDataLoading) {
             cleanupCloudStorage();
@@ -550,7 +546,6 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
         const db = await getDb();
         const doc = await db.get(DOCS_METADATA_STORE_NAME, docId) as CaseDocument;
         
-        // 1. Try Local
         const fileBlob = await db.get(DOCS_FILES_STORE_NAME, docId);
         if (fileBlob && doc) {
             if (doc.localState !== 'synced' && doc.localState !== 'archived') {
@@ -559,14 +554,12 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
             return new File([fileBlob], doc.name, { type: doc.type });
         }
 
-        // 2. Try Remote
         if (doc && isOnline && supabase) {
             try {
                 updateDocumentState(docId, 'downloading');
                 const { data, error } = await supabase.storage.from('documents').download(doc.storagePath);
                 
                 if (error) {
-                    // Handle "Object not found" as expired
                     const errorStr = JSON.stringify(error);
                     if (errorStr.includes('Object not found') || (error as any).statusCode === '404' || (error as any).status === 404) {
                         await updateDocumentState(docId, 'expired');
@@ -582,20 +575,15 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                 }
             } catch (err: any) {
                 console.error(`Download failed for ${doc.name}:`, err);
-                
-                // Handle empty error objects often returned by Supabase for 404s/Network issues
                 if (err && Object.keys(err).length === 0) {
-                     // Assume expired if we are online but get a weird empty error
                      if (isOnline) {
                          await updateDocumentState(docId, 'expired');
                          return null;
                      }
                 }
-                
                 await updateDocumentState(docId, 'error');
             }
         } else if (doc && !isOnline) {
-             // Offline and not in IDB
              await updateDocumentState(docId, 'pending_download');
         }
 
@@ -604,7 +592,6 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
 
     const addDocuments = async (caseId: string, files: FileList) => {
         if (!user) return;
-        const newDocs: CaseDocument[] = [];
         const db = await getDb();
 
         for (let i = 0; i < files.length; i++) {
@@ -621,15 +608,13 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                 size: file.size,
                 addedAt: new Date(),
                 storagePath,
-                localState: 'pending_upload', // Start as pending
+                localState: 'pending_upload', 
             };
 
-            // Save Metadata & File Locally immediately
             await db.put(DOCS_METADATA_STORE_NAME, newDoc);
             await db.put(DOCS_FILES_STORE_NAME, file, docId);
             setDocuments(prev => [...prev, newDoc]);
             
-            // Attempt Upload
             if (isOnline && supabase) {
                 try {
                     const { error } = await supabase.storage.from('documents').upload(storagePath, file);
@@ -637,7 +622,7 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                     await updateDocumentState(docId, 'synced');
                 } catch (e) {
                     console.error("Upload failed:", e);
-                    await updateDocumentState(docId, 'error'); // Retry logic could be added here
+                    await updateDocumentState(docId, 'error'); 
                 }
             }
         }
@@ -646,12 +631,10 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
 
     const deleteDocument = async (doc: CaseDocument) => {
         const db = await getDb();
-        // Delete Local
         await db.delete(DOCS_METADATA_STORE_NAME, doc.id);
         await db.delete(DOCS_FILES_STORE_NAME, doc.id);
         setDocuments(prev => prev.filter(d => d.id !== doc.id));
         
-        // Mark for Remote Deletion
         setDeletedIds(prev => ({ 
             ...prev, 
             documents: [...prev.documents, doc.id],
@@ -720,7 +703,6 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                     const updatedSessions = [...stage.sessions];
                     const currentSession = updatedSessions[sessionIndex];
                     
-                    // Mark current as postponed
                     updatedSessions[sessionIndex] = {
                         ...currentSession,
                         isPostponed: true,
@@ -729,7 +711,6 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                         updated_at: new Date(),
                     };
 
-                    // Create new session
                     const newSession: Session = {
                         id: `session-${Date.now()}`,
                         court: stage.court,
@@ -739,7 +720,7 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
                         opponentName: caseItem.opponentName,
                         isPostponed: false,
                         postponementReason: reason,
-                        assignee: currentSession.assignee, // Inherit assignee
+                        assignee: currentSession.assignee,
                         updated_at: new Date(),
                         user_id: user?.id,
                     };
@@ -783,7 +764,7 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
     // --- Sync Hook Integration ---
     const syncData = { clients, adminTasks, appointments, accountingEntries, invoices, assistants, documents, profiles, siteFinances };
     const { manualSync, fetchAndRefresh } = useSync({
-        user: effectiveUser, // Sync using the lawyer's ID if user is an assistant
+        user: effectiveUser, 
         localData: syncData,
         deletedIds,
         onDataSynced: (mergedData) => {
@@ -849,7 +830,7 @@ export const useSupabaseData = (user: User | null, isAuthLoading: boolean) => {
         realtimeAlerts, dismissRealtimeAlert, addRealtimeAlert,
         userApprovalAlerts, dismissUserApprovalAlert,
         userId: user?.id,
-        allSessions, // Exposed for App.tsx usage
-        unpostponedSessions, // Exposed for App.tsx usage
+        allSessions, 
+        unpostponedSessions, 
     };
 };

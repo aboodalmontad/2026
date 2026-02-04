@@ -4,7 +4,7 @@ import * as React from 'react';
 import type { User } from '@supabase/supabase-js';
 import { checkSupabaseSchema, fetchDataFromSupabase, upsertDataToSupabase, FlatData, deleteDataFromSupabase, fetchDeletionsFromSupabase } from './useOnlineData';
 import { getSupabaseClient } from '../supabaseClient';
-import { Client, Case, Stage, Session, CaseDocument, AppData, DeletedIds, getInitialDeletedIds, SyncDeletion } from '../types';
+import { Client, Case, Stage, Session, CaseDocument, AppData, DeletedIds, getInitialDeletedIds, SyncDeletion, Profile } from '../types';
 
 export type SyncStatus = 'loading' | 'syncing' | 'synced' | 'error' | 'unconfigured' | 'uninitialized';
 
@@ -48,14 +48,19 @@ const constructData = (flatData: Partial<FlatData>): AppData => {
     const sessionMap = new Map<string, Session[]>();
     (flatData.sessions || []).forEach(s => {
         const stageId = (s as any).stage_id;
+        if (!stageId) return;
         if (!sessionMap.has(stageId)) sessionMap.set(stageId, []);
-        sessionMap.get(stageId)!.push(s as Session);
+        sessionMap.get(stageId)!.push({
+            ...s,
+            stageId: stageId // Ensure stageId is set for UI logic
+        } as Session);
     });
 
     const stageMap = new Map<string, Stage[]>();
     (flatData.stages || []).forEach(st => {
         const stage = { ...st, sessions: sessionMap.get(st.id) || [] } as Stage;
         const caseId = (st as any).case_id;
+        if (!caseId) return;
         if (!stageMap.has(caseId)) stageMap.set(caseId, []);
         stageMap.get(caseId)!.push(stage);
     });
@@ -64,6 +69,7 @@ const constructData = (flatData: Partial<FlatData>): AppData => {
     (flatData.cases || []).forEach(cs => {
         const caseItem = { ...cs, stages: stageMap.get(cs.id) || [] } as Case;
         const clientId = (cs as any).client_id;
+        if (!clientId) return;
         if (!caseMap.has(clientId)) caseMap.set(clientId, []);
         caseMap.get(clientId)!.push(caseItem);
     });
@@ -71,6 +77,7 @@ const constructData = (flatData: Partial<FlatData>): AppData => {
     const invoiceItemMap = new Map<string, any[]>();
     (flatData.invoice_items || []).forEach(item => {
         const invoiceId = (item as any).invoice_id;
+        if(!invoiceId) return;
         if(!invoiceItemMap.has(invoiceId)) invoiceItemMap.set(invoiceId, []);
         invoiceItemMap.get(invoiceId)!.push(item);
     });
@@ -99,7 +106,6 @@ const mergeItems = <T extends { id?: any; name?: string; updated_at?: Date | str
         const id = getPk(localItem);
         if (!id) continue;
         
-        // If it was recently deleted remotely, skip it (Resurrection prevention)
         if (deletedSet.has(`${tableName}:${id}`)) continue;
 
         const remoteItem = remote.find(r => getPk(r) === id);
@@ -107,14 +113,13 @@ const mergeItems = <T extends { id?: any; name?: string; updated_at?: Date | str
             const localDate = new Date(localItem.updated_at || 0).getTime();
             const remoteDate = new Date(remoteItem.updated_at || 0).getTime();
             
-            if (localDate > remoteDate + 1000) { // Local is newer (with small buffer)
+            if (localDate > remoteDate + 1000) { 
                 toUpsert.push(localItem);
                 finalMap.set(id, localItem);
             } else {
                 finalMap.set(id, remoteItem);
             }
         } else {
-            // Truly new local item
             toUpsert.push(localItem);
             finalMap.set(id, localItem);
         }
@@ -125,7 +130,6 @@ const mergeItems = <T extends { id?: any; name?: string; updated_at?: Date | str
         const id = getPk(remoteItem);
         if (!id || finalMap.has(id)) continue;
         
-        // Only add if not locally or remotely deleted
         if (!deletedSet.has(`${tableName}:${id}`)) {
             finalMap.set(id, remoteItem);
         }
@@ -134,11 +138,10 @@ const mergeItems = <T extends { id?: any; name?: string; updated_at?: Date | str
     return { merged: Array.from(finalMap.values()), toUpsert };
 };
 
-// Filters local items against remote deletion log to prevent "Zombie" data resurrection.
 const applyDeletionsToLocal = (localFlatData: FlatData, deletions: SyncDeletion[]): FlatData => {
     if (!deletions || deletions.length === 0) return localFlatData;
 
-    const deletionMap = new Map<string, string>(); // Table:RecordID -> DeletedAt ISO
+    const deletionMap = new Map<string, string>();
     deletions.forEach(d => {
         deletionMap.set(`${d.table_name}:${d.record_id}`, d.deleted_at);
     });
@@ -152,7 +155,6 @@ const applyDeletionsToLocal = (localFlatData: FlatData, deletions: SyncDeletion[
             if (deletedAtStr) {
                 const deletedAt = new Date(deletedAtStr).getTime();
                 const updatedAt = new Date(item.updated_at || 0).getTime();
-                // If the local item hasn't been updated since it was deleted remotely, purge it.
                 if (updatedAt < (deletedAt + 2000)) return false; 
             }
             return true;
@@ -188,6 +190,7 @@ const applyDeletionsToLocal = (localFlatData: FlatData, deletions: SyncDeletion[
 
 
 export const useSync = ({ user, localData, deletedIds, onDataSynced, onDeletionsSynced, onSyncStatusChange, isOnline, isAuthLoading, syncStatus }: UseSyncProps) => {
+    const originalUserRef = React.useRef(user);
     const userRef = React.useRef(user);
     userRef.current = user;
 
@@ -196,7 +199,9 @@ export const useSync = ({ user, localData, deletedIds, onDataSynced, onDeletions
     const manualSync = React.useCallback(async () => {
         if (syncStatus === 'syncing' || isAuthLoading) return;
         const currentUser = userRef.current;
-        if (!isOnline || !currentUser) {
+        const realUser = originalUserRef.current;
+
+        if (!isOnline || !currentUser || !realUser) {
             setStatus('error', isOnline ? 'يجب تسجيل الدخول للمزامنة.' : 'يجب أن تكون متصلاً بالإنترنت للمزامنة.');
             return;
         }
@@ -219,7 +224,6 @@ export const useSync = ({ user, localData, deletedIds, onDataSynced, onDeletions
             const remoteFlatData = transformRemoteToLocal(remoteDataRaw);
             const localFlatData = applyDeletionsToLocal(flattenData(localData), remoteDeletions);
 
-            // Set of all deleted keys (local + remote)
             const deletedKeys = new Set<string>();
             remoteDeletions.forEach(d => deletedKeys.add(`${d.table_name}:${d.record_id}`));
             Object.entries(deletedIds).forEach(([table, ids]) => {
@@ -247,7 +251,6 @@ export const useSync = ({ user, localData, deletedIds, onDataSynced, onDeletions
                 (flatUpserts as any)[table] = toUpsert;
             }
 
-            // Cleanup local items about to be deleted remotely
             let successfulDeletions = getInitialDeletedIds();
 
             if (deletedIds.documentPaths?.length > 0) {
@@ -280,12 +283,11 @@ export const useSync = ({ user, localData, deletedIds, onDataSynced, onDeletions
             }
 
             setStatus('syncing', 'جاري إرسال التعديلات الجديدة...');
-            const upsertedDataRaw = await upsertDataToSupabase(flatUpserts as FlatData, currentUser);
+            const upsertedDataRaw = await upsertDataToSupabase(flatUpserts as FlatData, currentUser, realUser.id);
             const upsertedFlatData = transformRemoteToLocal(upsertedDataRaw);
             const upsertedMap = new Map();
             Object.values(upsertedFlatData).forEach(arr => (arr as any[])?.forEach(item => upsertedMap.set(item.id ?? item.name, item)));
 
-            // Update merged data with fresh data from server (timestamps, etc.)
             for (const table of tables) {
                 const merged = (mergedFlatData as any)[table];
                 if (Array.isArray(merged)) {
@@ -344,16 +346,16 @@ export const transformRemoteToLocal = (remote: any): Partial<FlatData> => {
     if (!remote) return {};
     return {
         clients: remote.clients?.map(({ contact_info, updated_at, ...r }: any) => ({ ...r, contactInfo: contact_info, updated_at: toDate(updated_at) })),
-        cases: remote.cases?.map(({ client_name, opponent_name, fee_agreement, updated_at, ...r }: any) => ({ ...r, clientName: client_name, opponentName: opponent_name, feeAgreement: fee_agreement, updated_at: toDate(updated_at) })),
-        stages: remote.stages?.map(({ case_number, first_session_date, decision_date, decision_number, decision_summary, decision_notes, updated_at, ...r }: any) => ({ ...r, caseNumber: case_number, firstSessionDate: toDate(first_session_date), decisionDate: toDate(decision_date), decisionNumber: decision_number, decisionSummary: decision_summary, decisionNotes: decision_notes, updated_at: toDate(updated_at) })),
-        sessions: remote.sessions?.map(({ case_number, client_name, opponent_name, postponement_reason, next_postponement_reason, is_postponed, next_session_date, updated_at, date, ...r }: any) => ({ ...r, caseNumber: case_number, clientName: client_name, opponentName: opponent_name, postponementReason: postponement_reason, nextPostponementReason: next_postponement_reason, isPostponed: is_postponed, nextSessionDate: toDate(next_session_date), date: toDateReq(date), updated_at: toDate(updated_at) })),
+        cases: remote.cases?.map(({ client_id, client_name, opponent_name, fee_agreement, updated_at, ...r }: any) => ({ ...r, client_id, clientName: client_name, opponentName: opponent_name, feeAgreement: fee_agreement, updated_at: toDate(updated_at) })),
+        stages: remote.stages?.map(({ case_id, case_number, first_session_date, decision_date, decision_number, decision_summary, decision_notes, updated_at, ...r }: any) => ({ ...r, case_id, caseNumber: case_number, firstSessionDate: toDate(first_session_date), decisionDate: toDate(decision_date), decisionNumber: decision_number, decisionSummary: decision_summary, decisionNotes: decision_notes, updated_at: toDate(updated_at) })),
+        sessions: remote.sessions?.map(({ stage_id, case_number, client_name, opponent_name, postponement_reason, next_postponement_reason, is_postponed, next_session_date, updated_at, date, ...r }: any) => ({ ...r, stage_id, caseNumber: case_number, clientName: client_name, opponentName: opponent_name, postponementReason: postponement_reason, nextPostponementReason: next_postponement_reason, isPostponed: is_postponed, nextSessionDate: toDate(next_session_date), date: toDateReq(date), updated_at: toDate(updated_at) })),
         admin_tasks: remote.admin_tasks?.map(({ due_date, order_index, updated_at, ...r }: any) => ({ ...r, dueDate: toDateReq(due_date), orderIndex: order_index, updated_at: toDate(updated_at) })),
         appointments: remote.appointments?.map(({ reminder_time_in_minutes, updated_at, date, ...r }: any) => ({ ...r, reminderTimeInMinutes: reminder_time_in_minutes, date: toDateReq(date), updated_at: toDate(updated_at) })),
         accounting_entries: remote.accounting_entries?.map(({ client_id, case_id, client_name, updated_at, date, ...r }: any) => ({ ...r, clientId: client_id, caseId: case_id, clientName: client_name, date: toDateReq(date), updated_at: toDate(updated_at) })),
         assistants: remote.assistants?.map((a: any) => ({ name: a.name })),
         invoices: remote.invoices?.map(({ client_id, client_name, case_id, case_subject, issue_date, due_date, tax_rate, updated_at, ...r }: any) => ({ ...r, clientId: client_id, clientName: client_name, caseId: case_id, caseSubject: case_subject, issueDate: toDateReq(issue_date), dueDate: toDateReq(due_date), taxRate: tax_rate, updated_at: toDate(updated_at) })),
-        invoice_items: remote.invoice_items?.map(({updated_at, ...r}: any) => ({...r, updated_at: toDate(updated_at)})),
-        case_documents: remote.case_documents?.map(({ user_id, case_id, added_at, storage_path, updated_at, ...r }: any) => ({...r, userId: user_id, caseId: case_id, addedAt: toDateReq(added_at), storagePath: storage_path, updated_at: toDate(updated_at) })),
+        invoice_items: remote.invoice_items?.map(({ invoice_id, updated_at, ...r }: any) => ({ ...r, invoice_id, updated_at: toDate(updated_at) })),
+        case_documents: remote.case_documents?.map(({ user_id, case_id, added_at, storage_path, updated_at, ...r }: any) => ({ ...r, userId: user_id, caseId: case_id, addedAt: toDateReq(added_at), storagePath: storage_path, updated_at: toDate(updated_at) })),
         profiles: remote.profiles?.map(({ full_name, mobile_number, is_approved, is_active, subscription_start_date, subscription_end_date, lawyer_id, permissions, created_at, updated_at, ...r }: any) => ({ ...r, full_name, mobile_number, is_approved, is_active, subscription_start_date, subscription_end_date, lawyer_id, permissions, created_at, updated_at: toDate(updated_at) })),
         site_finances: remote.site_finances?.map(({updated_at, payment_date, ...r}: any) => ({...r, payment_date, updated_at: toDate(updated_at)})),
     };

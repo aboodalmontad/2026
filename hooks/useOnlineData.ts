@@ -42,7 +42,7 @@ export const checkSupabaseSchema = async () => {
     };
     
     const tableCheckPromises = Object.entries(tableChecks).map(([table, query]) =>
-        supabase.from(table).select(query, { head: true }).then(res => ({ ...res, table }))
+        supabase.from(table).select(query, { head: true, count: 'exact' }).limit(0).then(res => ({ ...res, table }))
     );
 
     try {
@@ -53,9 +53,8 @@ export const checkSupabaseSchema = async () => {
                 const code = String(result.error.code || '');
                 if (code === '42P01' || message.includes('does not exist') || message.includes('relation') ) {
                     return { success: false, error: 'uninitialized', message: `Missing: ${result.table}.` };
-                } else {
-                    throw result.error;
                 }
+                // Ignore other errors like RLS blocks during schema check
             }
         }
         return { success: true, error: null, message: '' };
@@ -67,36 +66,37 @@ export const checkSupabaseSchema = async () => {
 
 /**
  * Fetches the entire dataset for the current user from Supabase.
+ * Optimized to handle partial failures so one bad table doesn't block the whole app.
  */
 export const fetchDataFromSupabase = async (): Promise<Partial<FlatData>> => {
     const supabase = getSupabaseClient();
     if (!supabase) throw new Error('Supabase client not available.');
 
-    const queries = [
-        supabase.from('clients').select('*'),
-        supabase.from('admin_tasks').select('*'),
-        supabase.from('appointments').select('*'),
-        supabase.from('accounting_entries').select('*'),
-        supabase.from('assistants').select('name'),
-        supabase.from('invoices').select('*'),
-        supabase.from('cases').select('*'),
-        supabase.from('stages').select('*'),
-        supabase.from('sessions').select('*'),
-        supabase.from('invoice_items').select('*'),
-        supabase.from('case_documents').select('*'),
-        supabase.from('profiles').select('*'),
-        supabase.from('site_finances').select('*'),
+    const tables = [
+        'clients', 'admin_tasks', 'appointments', 'accounting_entries', 
+        'assistants', 'invoices', 'cases', 'stages', 'sessions', 
+        'invoice_items', 'case_documents', 'profiles', 'site_finances'
     ];
 
-    const results = await Promise.all(queries);
-    const names = ['clients', 'admin_tasks', 'appointments', 'accounting_entries', 'assistants', 'invoices', 'cases', 'stages', 'sessions', 'invoice_items', 'case_documents', 'profiles', 'site_finances'];
-
     const flatData: any = {};
-    results.forEach((res, i) => {
-        if (res.error) throw new Error(`Fetch ${names[i]} failed: ${res.error.message}`);
-        flatData[names[i]] = res.data || [];
+    
+    // Execute each query independently to handle partial failures
+    const fetchPromises = tables.map(async (table) => {
+        try {
+            const { data, error } = await supabase.from(table).select('*');
+            if (error) {
+                console.warn(`Fetch failed for table ${table}:`, error.message);
+                flatData[table] = []; // Return empty array on failure
+            } else {
+                flatData[table] = data || [];
+            }
+        } catch (e) {
+            console.error(`Unexpected error fetching ${table}:`, e);
+            flatData[table] = [];
+        }
     });
 
+    await Promise.all(fetchPromises);
     return flatData;
 };
 
@@ -152,13 +152,13 @@ export const deleteDataFromSupabase = async (deletions: Partial<FlatData>, user:
     }
 };
 
-export const upsertDataToSupabase = async (data: Partial<FlatData>, user: User) => {
+export const upsertDataToSupabase = async (data: Partial<FlatData>, user: User, realUserId?: string) => {
     const supabase = getSupabaseClient();
     if (!supabase) throw new Error('Supabase client not available.');
 
-    const userId = user.id;
+    const userId = user.id; // Data Owner ID
+    const actualAuthId = realUserId || user.id;
 
-    // Helper to filter orphans before upsert
     const validClientIds = new Set(data.clients?.map(c => c.id));
     const validCaseIds = new Set(data.cases?.map(c => c.id));
     const validStageIds = new Set(data.stages?.map(s => s.id));
@@ -173,8 +173,15 @@ export const upsertDataToSupabase = async (data: Partial<FlatData>, user: User) 
     
     const results: any = {};
     
-    // Ordered Upserts to prevent FK violations
-    results.profiles = await upsertTable('profiles', data.profiles?.map(p => ({ ...p })));
+    const profilesToUpsert = data.profiles?.filter(p => {
+        if (p.id === actualAuthId) return true;
+        if (p.lawyer_id === actualAuthId) return true;
+        const myProfile = data.profiles?.find(pr => pr.id === actualAuthId);
+        if (myProfile?.role === 'admin') return true;
+        return false;
+    });
+
+    results.profiles = await upsertTable('profiles', profilesToUpsert?.map(p => ({ ...p })));
     results.assistants = await upsertTable('assistants', data.assistants?.map(a => ({ ...a, user_id: userId })), { onConflict: 'user_id,name' });
     results.clients = await upsertTable('clients', data.clients?.map(c => ({ ...c, user_id: userId, contact_info: (c as any).contactInfo })));
     
@@ -189,10 +196,8 @@ export const upsertDataToSupabase = async (data: Partial<FlatData>, user: User) 
         next_session_date: (s as any).nextSessionDate, assignee: s.assignee, updated_at: s.updated_at
     })));
 
-    // Fix: Corrected property access from i.client_id to i.clientId to match the Invoice type.
     results.invoices = await upsertTable('invoices', data.invoices?.filter(i => validClientIds.has(i.clientId)).map(i => ({ ...i, user_id: userId, client_id: (i as any).clientId, client_name: (i as any).clientName, case_id: (i as any).caseId, case_subject: (i as any).caseSubject, issue_date: (i as any).issueDate, due_date: (i as any).dueDate, tax_rate: (i as any).taxRate })));
     
-    // Fix: Corrected property access to i.invoice_id which is available on flattened InvoiceItem objects.
     results.invoice_items = await upsertTable('invoice_items', data.invoice_items?.filter(i => validInvoiceIds.has(i.invoice_id)).map(i => ({ ...i, user_id: userId })));
     results.case_documents = await upsertTable('case_documents', data.case_documents?.filter(d => validCaseIds.has(d.caseId)).map(d => ({ ...d, user_id: userId, case_id: d.caseId, added_at: d.addedAt, storage_path: d.storagePath })));
     
@@ -204,10 +209,6 @@ export const upsertDataToSupabase = async (data: Partial<FlatData>, user: User) 
     return results;
 };
 
-/**
- * Admin utility: Fetches every record from every table in the database.
- * Restricted by RLS to only work for 'admin' role profiles.
- */
 export const adminFetchFullDatabase = async () => {
     const supabase = getSupabaseClient();
     if (!supabase) throw new Error('Supabase client not available.');
@@ -230,15 +231,10 @@ export const adminFetchFullDatabase = async () => {
     return dbDump;
 };
 
-/**
- * Admin utility: Restores a full database dump.
- * Restricted by RLS to only work for 'admin' role profiles.
- */
 export const adminRestoreDatabase = async (dump: any) => {
     const supabase = getSupabaseClient();
     if (!supabase) throw new Error('Supabase client not available.');
 
-    // Order is important for FKs
     const tables = [
         'profiles', 'assistants', 'clients', 'cases', 'stages', 'sessions',
         'invoices', 'invoice_items', 'case_documents', 'admin_tasks', 
@@ -248,7 +244,6 @@ export const adminRestoreDatabase = async (dump: any) => {
     for (const table of tables) {
         const records = dump[table];
         if (records && Array.isArray(records) && records.length > 0) {
-            // Chunking might be needed for very large backups, but we'll start simple
             const { error } = await supabase.from(table).upsert(records);
             if (error) throw new Error(`Restore of ${table} failed: ${error.message}`);
         }
